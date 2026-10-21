@@ -37,7 +37,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 __title__ = "TugBoat"
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 __author__ = "Henrik Isefjær Olsen"
 __git__ = "https://github.com/hen-io/TugBoat"
 
@@ -927,9 +927,14 @@ def startup_update_check(cfg: "Config", dry_run: bool, db: "StatusDB | None") ->
             say(yellow(f"{SYM['warn']} {__title__} {latest} is available (you have {__version__}) - "
                        f"run with --self-update to install"))
         return
-    rel, newer, _ = check_update(timeout=3)
+    rel, newer, err = check_update(timeout=3)
     if db:
-        db.set_top("release_check", {"checked_at": now_iso(), "latest": rel["tag"] if rel else ""})
+        known = cached if isinstance(cached, dict) else {}
+        db.set_top("release_check", {"checked_at": now_iso(),
+                                     "latest": rel["tag"] if rel else str(known.get("latest") or ""),
+                                     "url": rel.get("url", "") if rel else str(known.get("url") or ""),
+                                     "published": rel.get("published", "") if rel else str(known.get("published") or ""),
+                                     "error": err})
         try:
             db.save()
         except OSError:
@@ -3324,11 +3329,24 @@ def remote_config(ref: ImageRef, digest: str, wanted: tuple[str, str]) -> tuple[
         return {}, [], ""
 
 
+VERSION_LABELS = (VERSION_LABEL, "org.label-schema.version", "version", "io.hass.version")
+BUILD_VERSION_RE = re.compile(r"version:-\s*(\S+)", re.I)
+NO_VERSION = ("", "latest", "unknown", "none", "null", "n/a")
+
+
 def image_version(labels: dict, env: list, ref: ImageRef) -> str:
-    version = str(labels.get(VERSION_LABEL) or "").strip()
-    if not version:
-        name = re.sub(r"[^A-Z0-9]", "_", ref.repo.rsplit("/", 1)[-1].upper()) + "_VERSION="
-        version = next((str(e)[len(name):].strip() for e in env if str(e).startswith(name)), "")
+    for key in VERSION_LABELS:
+        version = str(labels.get(key) or "").strip()
+        if version.lower() not in NO_VERSION:
+            return version
+    build = BUILD_VERSION_RE.search(str(labels.get("build_version") or ""))
+    if build:
+        return build.group(1)
+    repo = ref.repo.rsplit("/", 1)[-1].upper()
+    names = (re.sub(r"[^A-Z0-9]", "_", repo) + "_VERSION", re.sub(r"[^A-Z0-9]", "", repo) + "_VERSION",
+             "APP_VERSION", "VERSION")
+    values = dict(str(e).partition("=")[::2] for e in env)
+    version = next((values[n].strip() for n in names if values.get(n, "").strip().lower() not in NO_VERSION), "")
     return version or (ref.tag if re.search(r"\d", ref.tag) else "")
 
 
@@ -3816,9 +3834,10 @@ def run_soft_reset(cfg: Config, stacks: list[Path], dry_run: bool) -> int:
                 for key in FETCHED_KEYS:
                     entry.pop(key, None)
                 for c in entry.get("containers") or []:
-                    for key in ("icon", "icon_url", "icon_source"):
+                    for key in ("icon", "icon_url", "icon_source", "image_version", "latest_version", "update_available"):
                         c.pop(key, None) if isinstance(c, dict) else None
         db.data.pop("release_check", None)
+        db.data["tugboat"] = tugboat_block(None)
         tmp = cfg.status_file.with_name(f".{cfg.status_file.name}.{os.getpid()}.tmp")
         try:
             ensure_parent(tmp).write_text(json.dumps(db.data, indent=2) + "\n", encoding="utf-8")
@@ -3851,8 +3870,23 @@ def container_icons(stack: Path, containers: list[dict], images: list[dict], bas
         image = by_service.get(c.get("service"), {})
         found = found or {k: image.get(k, "") for k in ("icon", "icon_url", "icon_source")}
         out.append(dict(c, icon=found.get("icon", ""), icon_url=found.get("icon_url", ""),
-                        icon_source=found.get("icon_source", ""), icon_file=found.get("icon_file", "")))
+                        icon_source=found.get("icon_source", ""), icon_file=found.get("icon_file", ""),
+                        **container_version(c, images, image)))
     return out
+
+
+def container_version(c: dict, images: list[dict], fallback: dict) -> dict:
+    use, image = None, fallback
+    for entry in images:
+        use = next((u for u in entry.get("in_use") or [] if isinstance(u, dict) and u.get("container") == c.get("name")),
+                   None)
+        if use:
+            image = entry
+            break
+    version = str((use or {}).get("version") or image.get("local_version") or "")
+    outdated = image.get("status") in IMAGE_OUTDATED or (use is not None and not use.get("current", True))
+    return {"image_version": version, "update_available": bool(outdated),
+            "latest_version": str(image.get("remote_version") or "") if outdated else version}
 
 
 def container_logo(stack: Path, names: list[str], only_one: bool, base: Path) -> dict | None:
@@ -3957,17 +3991,29 @@ def declared_images(stack: Path, containers: list[dict]) -> dict[str, dict]:
     return found
 
 
-def running_image_ids(containers: list[dict]) -> dict[str, set[str]]:
+def running_image_ids(containers: list[dict]) -> dict[str, tuple[str, str]]:
     names = [c["name"] for c in containers if c["name"]]
-    ids: dict[str, set[str]] = {}
+    found: dict[str, tuple[str, str]] = {}
     if not names:
-        return ids
-    _, out, _ = docker(["inspect", "--type", "container", "--format", "{{.Config.Image}}\t{{.Image}}", *names])
+        return found
+    _, out, _ = docker(["inspect", "--type", "container", "--format", "{{.Name}}\t{{.Config.Image}}\t{{.Image}}", *names])
     for line in out.splitlines():
-        image, _, image_id = line.strip().partition("\t")
-        if image and image_id:
-            ids.setdefault(image, set()).add(image_id)
-    return ids
+        parts = line.strip().split("\t")
+        if len(parts) == 3 and all(parts):
+            found[parts[0].lstrip("/")] = (parts[1], parts[2])
+    return found
+
+
+def running_version(image_id: str, pulled_id: str, info: dict, ref: "ImageRef | None", cache: dict) -> str:
+    if image_id == pulled_id or ref is None:
+        return info["local_version"]
+    if image_id not in cache:
+        try:
+            old = local_image(image_id)
+        except RegistryError:
+            old = None
+        cache[image_id] = image_version(old.labels, old.env, ref) if old else ""
+    return cache[image_id]
 
 
 def check_images(stacks: list[Path], snaps: dict[str, dict], quiet: bool = False,
@@ -3977,7 +4023,7 @@ def check_images(stacks: list[Path], snaps: dict[str, dict], quiet: bool = False
     if busy:
         write(f"  {cyan(SPINNER[0])} {dim('Checking registries for new images...')}")
 
-    def gather(stack: Path) -> tuple[dict[str, dict], dict[str, set[str]]]:
+    def gather(stack: Path) -> tuple[dict[str, dict], dict[str, tuple[str, str]]]:
         containers = snaps.get(stack.name, {}).get("containers") or []
         declared = declared_images(stack, containers)
         for entry in declared.values():
@@ -3998,13 +4044,20 @@ def check_images(stacks: list[Path], snaps: dict[str, dict], quiet: bool = False
     result: dict[str, dict] = {}
     paths = {stack.name: stack for stack in stacks}
     base = db.path.parent if db else LAYOUT.data
-    for name, (declared, in_use) in gathered.items():
+    versions: dict[str, str] = {}
+    for name, (declared, running) in gathered.items():
+        in_use: dict[str, set[str]] = {}
+        for image, image_id in running.values():
+            in_use.setdefault(image, set()).add(image_id)
         images = []
         for image, entry in sorted(declared.items()):
             info = dict(checked[image], image=image, services=sorted(entry["services"]))
             image_id = info.pop("id")
-            if info["status"] == "up_to_date" and in_use.get(image) and image_id not in in_use[image]:
+            if info["status"] == "up_to_date" and in_use.get(image, set()) - {image_id}:
                 info.update(status="update_available", detail="new image is pulled, containers still run the old one")
+            ref = parse_image_ref(image)
+            info["in_use"] = [{"container": c, "version": running_version(iid, image_id, info, ref, versions),
+                               "current": iid == image_id} for c, (img, iid) in sorted(running.items()) if img == image]
             info.update(NO_ICON, icon_source="")
             names = list(dict.fromkeys(entry["names"]))
             found = container_logo(paths[name], names, sum(len(e["services"]) for e in declared.values()) == 1, base)
@@ -4020,7 +4073,7 @@ def check_images(stacks: list[Path], snaps: dict[str, dict], quiet: bool = False
             images.append({k: info[k] for k in ("image", "services", "status", "local_version", "remote_version",
                                                 "local_release_date", "remote_release_date",
                                                 "local_digest", "remote_digest", "source_url", "icon", "icon_url",
-                                                "icon_source", "detail")})
+                                                "icon_source", "detail", "in_use")})
         first = first_service(paths[name]) or min((s for i in images for s in i["services"]), default="")
         containers = container_icons(paths[name], snaps.get(name, {}).get("containers") or [], images, base)
         first_icon = next((c for c in containers if c.get("service") == first), None) or next(
@@ -4086,6 +4139,16 @@ def file_lock(path: Path, shared: bool = False):
 
 
 STATUS_FILE_MODE = 0o644
+
+
+def tugboat_block(check: object) -> dict:
+    check = check if isinstance(check, dict) else {}
+    latest = str(check.get("latest") or "")
+    newer = bool(latest) and parse_version(latest) > parse_version(__version__)
+    return {"version": __version__, "update_available": newer, "latest_version": latest,
+            "release_url": str(check.get("url") or "") if newer else "",
+            "release_date": str(check.get("published") or "") if newer else "",
+            "checked_at": str(check.get("checked_at") or ""), "check_error": str(check.get("error") or "")}
 
 
 class StatusDB:
@@ -4211,6 +4274,7 @@ class StatusDB:
         data["summary"] = summary
         data.update(self._top)
         data["tugboat_version"] = __version__
+        data["tugboat"] = tugboat_block(data.get("release_check"))
         data["written_at"] = now_iso()
         tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         try:

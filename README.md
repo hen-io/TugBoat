@@ -69,7 +69,7 @@ wget -qO- https://raw.githubusercontent.com/hen-io/TugBoat/main/install.sh | sud
 | `tugboat --version` | Show the TugBoat version |
 ## Status file
 
-Every health check and action writes `tugboat.json` (by default in your container folder) with the health of every stack, its containers, whether newer images are available and the result of the last action.
+Every health check and action writes `tugboat.json` (by default in your container folder) with the health of every stack, its containers, whether newer images are available and the result of the last action. Each container has `image_version` (the version it runs), `update_available` and `latest_version`; each image lists `local_version`, `remote_version` and `in_use` (which container runs which version). The `tugboat` block holds the installed TugBoat version and, when a newer release exists, `update_available`, `latest_version`, `release_url` and `release_date`.
 
 ## Configuration
 
