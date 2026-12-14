@@ -16,6 +16,7 @@ import platform
 import pwd
 import queue
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -23,21 +24,24 @@ import stat
 import tarfile
 import subprocess
 import sys
+import termios
+import textwrap
 import threading
 import time
+import tty
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 __title__ = "TugBoat"
-__version__ = "0.9.2"
+__version__ = "0.10.0"
 __author__ = "Henrik Isefjær Olsen"
 __git__ = "https://github.com/hen-io/TugBoat"
 
@@ -2379,6 +2383,7 @@ def ask_for_action() -> str | None:
     _menu_item("5", f"Restart  {dim('stop → start, no pull' if UNICODE else 'stop, start, no pull')}")
     _menu_item("6", f"Rollback  {dim('restore a backup of one stack')}")
     _menu_item("7", f"Remove  {dim('docker compose down: removes the containers, keeps the files')}")
+    _menu_item("8", f"Backups  {dim('browse, sort, restore and delete backups')}")
     _menu_item("q", dim("Quit"))
     while True:
         answer = _prompt()
@@ -2398,6 +2403,8 @@ def ask_for_action() -> str | None:
             return "rollback"
         if answer in ("7", "remove"):
             return "remove"
+        if answer in ("8", "b", "backups"):
+            return "backups"
         say(yellow("  Invalid choice, try again."))
 
 
@@ -2759,18 +2766,36 @@ def list_backups(stack: Path, cfg: Config) -> list[tuple[datetime, Path]]:
     return backups
 
 
-def tree_size_over(root: Path, limit: int) -> bool:
-    total = 0
+def tree_stats(root: Path, limit: int | None = None, stop: threading.Event | None = None) -> tuple[int, int]:
+    total = count = 0
     for folder, _, files in os.walk(root):
+        if stop and stop.is_set():
+            break
         for name in files:
             try:
                 st = os.lstat(os.path.join(folder, name))
             except OSError:
                 continue
+            count += 1
             total += st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
-            if total > limit:
-                return True
-    return False
+            if limit is not None and total > limit:
+                return total, count
+    return total, count
+
+
+def tree_size_over(root: Path, limit: int) -> bool:
+    return tree_stats(root, limit)[0] > limit
+
+
+TRASH_PREFIX = ".deleting-"
+
+
+def remove_backup(folder: Path) -> None:
+    if folder.is_symlink():
+        raise OSError(f"{folder.name} is a link, not a backup folder")
+    for leftover in folder.parent.glob(TRASH_PREFIX + "*"):
+        shutil.rmtree(leftover, ignore_errors=True)
+    shutil.rmtree(folder.rename(folder.with_name(TRASH_PREFIX + folder.name)))
 
 
 def prune_work(stack: Path, cfg: Config) -> StepWork:
@@ -2784,7 +2809,7 @@ def prune_work(stack: Path, cfg: Config) -> StepWork:
         for _, d in old:
             emit(f"removing {d.name}")
             try:
-                shutil.rmtree(d)
+                remove_backup(d)
             except OSError as e:
                 failed.append(f"{d}: {e}")
         kept = len(backups) - len(old)
@@ -4245,6 +4270,9 @@ class StatusDB:
             values["last_update"] = now_iso()
         self._set(res.name, values)
 
+    def set_last_backup(self, name: str, folder: str) -> None:
+        self._set(name, {"last_backup": folder})
+
     def forget_missing(self, existing: list[Path]) -> None:
         self._known = {s.name for s in existing}
         for name in [n for n in self.data["stacks"] if n not in self._known]:
@@ -4926,6 +4954,481 @@ def take_backup(stack: Path, cfg: Config, ui: Runner, res: StackResult, label: s
     return out
 
 
+@dataclass(eq=False)
+class BackupEntry:
+    stack: str
+    when: datetime
+    path: Path
+    volumes: list[dict] = field(default_factory=list)
+    size: int | None = None
+    files: int = 0
+
+    @property
+    def age(self) -> str:
+        return fmt_age((datetime.now() - self.when).total_seconds())
+
+
+def backup_owners(cfg: Config) -> list[str]:
+    parts = Path(cfg.backup_path).parts
+    at = next((i for i, part in enumerate(parts) if STACK_PLACEHOLDER in part), None)
+    if at is None:
+        return [""]
+    base, token = Path(*parts[:at]), re.escape(STACK_PLACEHOLDER)
+    pattern = re.compile(re.escape(parts[at]).replace(token, "(.+)", 1).replace(token, r"\1"))
+    matches = [pattern.fullmatch(d.name) for d in base.iterdir()] if base.is_dir() else []
+    return sorted(m.group(1) for m in matches if m)
+
+
+def all_backups(cfg: Config) -> list[BackupEntry]:
+    found = [BackupEntry(name, when, folder, backup_volumes_of(folder))
+             for name in backup_owners(cfg) for when, folder in list_backups(Path(name), cfg)]
+    return sorted(found, key=lambda e: e.when, reverse=True)
+
+
+def pick_backups(names: list[str], entries: list[BackupEntry], stacks: list[Path]) -> list[BackupEntry]:
+    if any(not e.stack for e in entries):
+        raise ValueError(f"backup_path has no {STACK_PLACEHOLDER}, so the backups of one stack cannot be told apart")
+    known = {e.stack for e in entries} | {s.name for s in stacks}
+    picked: set[str] = set()
+    for raw in names:
+        name = raw.strip().strip("/")
+        match = [name] if name in known else [k for k in known if k.lower() == name.lower()]
+        if len(match) != 1:
+            raise ValueError(f"No stack or backups named '{name}'. "
+                             f"With backups: {', '.join(sorted({e.stack for e in entries})) or 'none'}")
+        picked.add(match[0])
+    return [e for e in entries if e.stack in picked]
+
+
+def measure_backup(entry: BackupEntry, stop: threading.Event | None = None) -> None:
+    size, files = tree_stats(entry.path, stop=stop)
+    if not (stop and stop.is_set()):
+        entry.files, entry.size = files, size
+
+
+def total_size(entries: list[BackupEntry]) -> int:
+    return sum(e.size or 0 for e in entries)
+
+
+def fmt_count(count: int) -> str:
+    return f"{count} backup{'s' if count != 1 else ''}"
+
+
+def prunable(entries: list[BackupEntry], keep: int, older_than: float) -> list[BackupEntry]:
+    seen: dict[str, int] = {}
+    found = []
+    for entry in sorted(entries, key=lambda e: e.when, reverse=True):
+        seen[entry.stack] = seen.get(entry.stack, 0) + 1
+        if seen[entry.stack] > keep and (datetime.now() - entry.when).total_seconds() >= older_than:
+            found.append(entry)
+    return found
+
+
+def delete_work(entries: list[BackupEntry], cfg: Config, stacks: list[Path], wait_for: float = 0) -> StepWork:
+    def work(emit: Callable[[str], None]) -> tuple[bool, str, list[str]]:
+        stack = entries[0].stack
+        with ExitStack() as locks:
+            for name in [stack] if stack else [s.name for s in stacks]:
+                if not locks.enter_context(stack_job(Path(name), wait_for)):
+                    return False, f"another job is running on {name} - nothing was deleted", []
+            failed: list[str] = []
+            removed = 0
+            for entry in entries:
+                if cancelled():
+                    return False, f"cancelled, {removed} of {len(entries)} deleted", failed
+                emit(f"deleting {entry.path.name}")
+                try:
+                    remove_backup(entry.path)
+                    removed += 1
+                except OSError as e:
+                    failed.append(f"{entry.path}: {e.strerror or e}")
+            if stack:
+                try:
+                    cfg.backup_root(stack).rmdir()
+                except OSError:
+                    pass
+        if failed:
+            return False, f"{len(failed)} of {fmt_count(len(entries))} could not be deleted", failed
+        size = total_size(entries)
+        return True, f"deleted {fmt_count(removed)}" + (f", {fmt_size(size)}" if size else ""), []
+    return work
+
+
+def refresh_last_backup(db: StatusDB | None, names: set[str], cfg: Config) -> None:
+    if not db:
+        return
+    changed = False
+    for name in names if "" not in names else set(db.data["stacks"]):
+        last = db.stack(name).get("last_backup")
+        if last and not Path(str(last)).exists():
+            left = list_backups(Path(name), cfg)
+            db.set_last_backup(name, str(left[0][1]) if left else "")
+            changed = True
+    if changed:
+        try:
+            db.save()
+        except OSError as e:
+            say(yellow(f"{SYM['warn']} Status file not updated: {e.strerror or e}"))
+
+
+def prune_selection(names: list[str], cfg: Config, stacks: list[Path], args: argparse.Namespace) -> list[BackupEntry]:
+    if not names and (args.prune or args.stack):
+        raise ValueError("--prune got an empty stack name - nothing was deleted")
+    if names and args.all:
+        raise ValueError("Give stack names or --all, not both.")
+    if not names and args.auto and not args.all:
+        raise ValueError("--prune --auto needs stack names, or --all for the backups of every stack")
+    if not (args.auto or args.dry_run or sys.stdin.isatty()):
+        raise ValueError("Add --auto to delete backups without a terminal")
+    if args.keep is not None and args.keep < 0:
+        raise ValueError("--keep must be 0 or more")
+    if args.older_than is not None and not args.older_than.strip():
+        raise ValueError("--older-than needs an age, for example 30d")
+    age = parse_duration(args.older_than, 0)
+    entries = all_backups(cfg)
+    if names:
+        entries = pick_backups(names, entries, stacks)
+    if args.keep and any(not e.stack for e in entries):
+        raise ValueError(f"--keep needs {STACK_PLACEHOLDER} in backup_path: the stacks share one backup folder")
+    return prunable(entries, args.keep or 0, age)
+
+
+def run_prune(names: list[str], cfg: Config, stacks: list[Path], db: StatusDB | None,
+              args: argparse.Namespace) -> int:
+    try:
+        entries = prune_selection(names, cfg, stacks, args)
+    except (OSError, ValueError) as e:
+        say_error(str(e))
+        return 2
+    if not entries:
+        say(f"\n{green(SYM['ok'])} No backups to delete\n")
+        return 0
+    if IS_TTY:
+        write(f"  {cyan(SPINNER[0])} {dim('Measuring backups...')}")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(measure_backup, entries))
+    if IS_TTY:
+        write("\r\033[K")
+    groups: dict[str, list[BackupEntry]] = {}
+    for entry in sorted(entries, key=lambda e: e.stack.lower()):
+        groups.setdefault(entry.stack, []).append(entry)
+    rule("Backups to delete")
+    width = max(len(name or SHARED_BACKUPS) for name in groups)
+    for name, found in groups.items():
+        say(f"  {name or SHARED_BACKUPS:<{width}}  {fmt_count(len(found)):>11}  {fmt_size(total_size(found)):>9}")
+        for entry in found if args.dry_run or args.verbose else []:
+            say(dim(f"      {entry.path}  {fmt_size(entry.size or 0)}, {entry.age}"))
+    total = f"{fmt_count(len(entries))} ({fmt_size(total_size(entries))})"
+    if args.dry_run:
+        say("\n" + cyan(f"{SYM['dry']} Dry run - would delete {total}") + "\n")
+        return 0
+    if not args.auto:
+        say()
+        owner = ", ".join(groups) if names else "ALL stacks"
+        if _prompt(f"Delete {total} of {owner}? This cannot be undone. [y/N] ") not in ("y", "yes"):
+            say(dim("Cancelled."))
+            return 0
+    ui, ok = Runner(args.verbose, False), True
+    rule("Deleting")
+    try:
+        for name, found in groups.items():
+            out = ui.step(name or SHARED_BACKUPS,
+                          delete_work(found, cfg, stacks, STACK_LOCK_WAIT if args.auto else 0))
+            ok = ok and out.ok
+            for line in out.details:
+                say(f"      {line}")
+    finally:
+        refresh_last_backup(db, set(groups), cfg)
+    say()
+    return 0 if ok else 1
+
+
+SHARED_BACKUPS = "(all stacks)"
+KEY_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO.|.", re.S)
+KEY_NAMES = {"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down", "\x1b[C": "right", "\x1bOC": "right",
+             "\x1b[D": "left", "\x1bOD": "left", "\x1b[5~": "pgup", "\x1b[6~": "pgdn", "\x1b[H": "home",
+             "\x1bOH": "home", "\x1b[1~": "home", "\x1b[F": "end", "\x1bOF": "end", "\x1b[4~": "end",
+             "\r": "enter", "\n": "enter", "\x1b": "esc", "\x7f": "esc"}
+
+
+class Screen:
+
+    def __enter__(self) -> "Screen":
+        self.fd = sys.stdin.fileno()
+        self.keys: list[str] = []
+        self.last = ""
+        self.saved = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        write("\033[?1049h\033[?25l\033[?7l")
+        return self
+
+    def __exit__(self, *_) -> None:
+        write("\033[?7h\033[?25h\033[?1049l")
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def show(self, lines: list[str]) -> None:
+        frame = "\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J"
+        if frame != self.last:
+            self.last = frame
+            write(frame)
+
+    def key(self, timeout: float) -> str:
+        if not self.keys and select.select([self.fd], [], [], timeout)[0]:
+            data = self._read()
+            if data.endswith(b"\x1b") and select.select([self.fd], [], [], 0.05)[0]:
+                data += self._read()
+            self.keys = [KEY_NAMES.get(k, k.lower() if len(k) == 1 else "")
+                         for k in KEY_RE.findall(data.decode("utf-8", "ignore"))]
+        return self.keys.pop(0) if self.keys else ""
+
+    def _read(self) -> bytes:
+        try:
+            data = os.read(self.fd, 64)
+        except OSError:
+            data = b""
+        if not data:
+            raise KeyboardInterrupt
+        return data
+
+
+def plain(text: str) -> str:
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+BACKUP_SORTS = (
+    ("date", lambda e: e.when, True, "newest first", "oldest first"),
+    ("size", lambda e: e.size, True, "largest first", "smallest first"),
+    ("app", lambda e: e.stack.lower(), False, "A-Z", "Z-A"),
+)
+
+
+class BackupMenu:
+
+    def __init__(self, entries: list[BackupEntry], cfg: Config, stacks: list[Path], db: StatusDB | None,
+                 dry_run: bool = False):
+        self.entries, self.cfg, self.stacks, self.db, self.dry_run = list(entries), cfg, stacks, db, dry_run
+        self.sort, self.flipped = 0, False
+        self.selected: BackupEntry | None = None
+        self.opened: BackupEntry | None = None
+        self.option = self.top = 0
+        self.page = 10
+        self.facts: list[tuple[str, str]] = []
+        self.question: tuple[str, list[BackupEntry]] | None = None
+        self.doomed: list[BackupEntry] = []
+        self.notice = ""
+        self.picked: BackupEntry | None = None
+        self.done = False
+        self.home()
+
+    def home(self) -> None:
+        self.selected = next(iter(self.rows()), None)
+        self.top = 0
+
+    def rows(self) -> list[BackupEntry]:
+        _, value, high_first, _, _ = BACKUP_SORTS[self.sort]
+        newest = sorted(self.entries, key=lambda e: e.when, reverse=True)
+        values = {e: value(e) for e in newest}
+        known = sorted((e for e in newest if values[e] is not None), key=values.get, reverse=high_first != self.flipped)
+        return known + [e for e in newest if values[e] is None]
+
+    def siblings(self, entry: BackupEntry) -> list[BackupEntry]:
+        return [e for e in self.entries if e.stack == entry.stack]
+
+    def restore_stack(self, entry: BackupEntry) -> Path | None:
+        return next((s for s in self.stacks if s.name == entry.stack), None)
+
+    def options(self) -> list[tuple[str, str, Callable[[], None]]]:
+        entry = self.opened
+        found = []
+        if self.restore_stack(entry):
+            found.append(("r", f"Restore {entry.stack} to this backup", self.restore))
+        found.append(("d", "Delete this backup", lambda: self.ask([entry])))
+        same = self.siblings(entry)
+        if entry.stack and len(same) > 1:
+            found.append(("a", f"Delete all {len(same)} backups of {entry.stack}", lambda: self.ask(same)))
+        return found + [("b", "Back", self.close)]
+
+    def open(self, entry: BackupEntry) -> None:
+        self.opened, self.option = entry, 0
+        try:
+            names = sorted(e.name + ("/" if e.is_dir() and not e.is_symlink() else "")
+                           for e in entry.path.iterdir() if e.name != VOLUME_DIR)
+        except OSError as e:
+            names = [f"could not be read: {e.strerror or e}"]
+        volumes = []
+        for volume in entry.volumes:
+            try:
+                size = fmt_size((entry.path / VOLUME_DIR / str(volume["file"])).stat().st_size)
+            except OSError:
+                size = "archive missing"
+            volumes.append(f"{volume['name']} ({size})")
+        self.facts = [("Folder", str(entry.path)), ("Volumes", ", ".join(volumes) or "none"),
+                      ("Contents", ", ".join(names) or "empty")]
+
+    def close(self) -> None:
+        self.opened = None
+
+    def restore(self) -> None:
+        self.picked, self.done = self.opened, True
+
+    def ask(self, entries: list[BackupEntry]) -> None:
+        what = f"backup {entries[0].path.name}" if len(entries) == 1 else f"all {fmt_count(len(entries))}"
+        owner = f" of {entries[0].stack}" if entries[0].stack else ""
+        self.question = (f"Delete {what}{owner}? This cannot be undone. [y/N]", entries)
+
+    def press(self, key: str) -> None:
+        self.notice = ""
+        if self.question:
+            _, entries = self.question
+            self.question = None
+            if key == "y":
+                self.doomed = entries
+            else:
+                self.notice = dim("Cancelled - nothing was deleted")
+        elif self.opened:
+            self.press_details(key)
+        else:
+            self.press_list(key)
+
+    def press_list(self, key: str) -> None:
+        rows = self.rows()
+        at = rows.index(self.selected) if self.selected in rows else 0
+        moves = {"up": at - 1, "down": at + 1, "pgup": at - self.page, "pgdn": at + self.page, "home": 0,
+                 "end": len(rows) - 1}
+        if key in ("q", "esc"):
+            self.done = True
+        elif key in moves and rows:
+            self.selected = rows[min(max(0, moves[key]), len(rows) - 1)]
+        elif key in ("enter", "right") and self.selected:
+            self.open(self.selected)
+        elif key == "s":
+            self.sort, self.flipped = (self.sort + 1) % len(BACKUP_SORTS), False
+            self.home()
+        elif key == "r":
+            self.flipped = not self.flipped
+            self.home()
+
+    def press_details(self, key: str) -> None:
+        options = self.options()
+        if key in ("q", "esc", "left"):
+            self.close()
+        elif key in ("up", "down"):
+            self.option = (self.option + (1 if key == "down" else -1)) % len(options)
+        elif key == "enter":
+            options[min(self.option, len(options) - 1)][2]()
+        else:
+            next((run for hotkey, _, run in options if hotkey == key), lambda: None)()
+
+    def delete(self) -> None:
+        doomed, self.doomed = self.doomed, []
+        if self.dry_run:
+            self.notice = cyan(f"{SYM['dry']} Dry run - would delete {fmt_count(len(doomed))}")
+            return
+        rows = self.rows()
+        at = rows.index(self.selected) if self.selected in rows else 0
+        try:
+            ok, note, details = delete_work(doomed, self.cfg, self.stacks)(lambda line: None)
+        finally:
+            refresh_last_backup(self.db, {e.stack for e in doomed}, self.cfg)
+        self.entries = [e for e in self.entries if e not in doomed or e.path.is_dir()]
+        if self.opened not in self.entries:
+            self.close()
+        rows = self.rows()
+        if self.selected not in rows:
+            self.selected = rows[min(at, len(rows) - 1)] if rows else None
+        text = plain(note + (f": {details[0]}" if details else ""))
+        self.notice = green(f"{SYM['ok']} {text}") if ok else red(f"{SYM['fail']} {text}")
+
+    def lines(self, width: int, height: int) -> list[str]:
+        body = self.detail_lines(width, height - 2) if self.opened else self.list_lines(height - 2)
+        if self.doomed:
+            status = yellow(f"Deleting {fmt_count(len(self.doomed))}...")
+        else:
+            status = yellow(self.question[0]) if self.question else self.notice
+        body = body[:max(0, height - 2)]
+        return (body + [""] * (height - 2 - len(body)) + [status, dim(self.hint())])[-max(1, height):]
+
+    def hint(self) -> str:
+        move, sep = ("↑↓", " · ") if UNICODE else ("up/down", " | ")
+        if self.question:
+            return sep.join(("y delete", "any other key cancel"))
+        if self.opened:
+            return sep.join((f"{move} choose", "Enter do it", "q back"))
+        return sep.join((f"{move} move", "Enter open", f"s sort ({'/'.join(s[0] for s in BACKUP_SORTS)})", "r reverse",
+                         "q back"))
+
+    def list_lines(self, height: int) -> list[str]:
+        name, _, _, normal, flipped = BACKUP_SORTS[self.sort]
+        rows = self.rows()
+        unknown = any(e.size is None for e in rows)
+        total = f"{fmt_count(len(rows))}, {fmt_size(total_size(rows))}{' (measuring...)' if unknown else ''}"
+        lines = [f"{bold('Backups')}  {total}  {dim(f'sorted by {name}, {flipped if self.flipped else normal}')}", ""]
+        if not rows:
+            return lines + [dim("  No backups")]
+        active = {s.name for s in self.stacks}
+        labels = {e: plain(e.stack or SHARED_BACKUPS) for e in rows}
+        wide = min(30, max(5, *(len(label) for label in labels.values())))
+        lines.append(dim(f"  {'Stack':<{wide}}  {'Date':<16}  {'Age':<8}  {'Size':>9}  Volumes"))
+        self.page = max(1, height - len(lines))
+        at = rows.index(self.selected) if self.selected in rows else 0
+        self.top = max(0, min(max(self.top, at - self.page + 1), at, len(rows) - self.page))
+        for entry in rows[self.top:self.top + self.page]:
+            size = fmt_size(entry.size) if entry.size is not None else "..."
+            gone = "  (no active stack)" if entry.stack and entry.stack not in active else ""
+            text = (f"{labels[entry][:wide]:<{wide}}  {entry.when:%Y-%m-%d %H:%M}  {entry.age:<8}  {size:>9}  "
+                    f"{len(entry.volumes) or '-'}{gone}")
+            lines.append(cyan(f"{SYM['arrow']} ") + bold(text) if entry is self.selected else f"  {text}")
+        return lines
+
+    def detail_lines(self, width: int, height: int) -> list[str]:
+        entry = self.opened
+        size = f"{fmt_size(entry.size)}, {entry.files} file(s)" if entry.size is not None else "measuring..."
+        facts = [("Created", f"{entry.when:%Y-%m-%d %H:%M:%S} ({entry.age})"), ("Size", size), *self.facts]
+        def row(label: str, text: str) -> str:
+            return f"  {dim(f'{label:<10}')}  {text}"
+        body: list[str] = []
+        for label, value in facts:
+            parts = textwrap.wrap(plain(value), max(20, width - 14), break_on_hyphens=False) or [""]
+            if len(parts) > 4:
+                parts = [*parts[:3], "..."]
+            body += [row("" if i else label, part) for i, part in enumerate(parts)]
+        if not self.restore_stack(entry):
+            why = "no active stack with this name" if entry.stack else f"backup_path has no {STACK_PLACEHOLDER}"
+            body.append(row("Restore", dim(f"not possible: {why}")))
+        options = self.options()
+        at = min(self.option, len(options) - 1)
+        menu = [f"{cyan(SYM['arrow']) if i == at else ' '} {cyan(key)}  {bold(text) if i == at else text}"
+                for i, (key, text, _) in enumerate(options)]
+        title = f"{bold(plain(entry.stack or SHARED_BACKUPS))} {dim(SYM['arrow'])} {entry.path.name}"
+        return [title, "", *body[:max(0, height - len(menu) - 3)], "", *menu]
+
+
+def run_backup_menu(names: list[str], cfg: Config, stacks: list[Path], db: StatusDB | None,
+                    dry_run: bool) -> BackupEntry | None:
+    entries = all_backups(cfg)
+    if names:
+        entries = pick_backups(names, entries, stacks)
+    menu = BackupMenu(entries, cfg, stacks, db, dry_run)
+    stop = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        with Screen() as screen:
+            for entry in entries:
+                pool.submit(measure_backup, entry, stop)
+            while not menu.done:
+                screen.show(menu.lines(*shutil.get_terminal_size((100, 24))))
+                if menu.doomed:
+                    menu.delete()
+                    continue
+                key = screen.key(0.3 if any(e.size is None for e in menu.entries) else 1)
+                if key:
+                    menu.press(key)
+    finally:
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+    return menu.picked
+
+
 def update_stack(stack: Path, cfg: Config, do_backup: bool, ui: Runner) -> StackResult:
     res = StackResult(stack.name)
 
@@ -5078,7 +5581,7 @@ def parse_duration(value: object, default: float) -> float:
         return default
     match = DURATION_RE.match(str(value).strip().lower())
     if not match:
-        raise ValueError(f"'{value}' is not a duration (use 30s, 5m, 2h)")
+        raise ValueError(f"'{value}' is not a duration (use 30s, 5m, 2h, 30d)")
     return float(match.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
 
 
@@ -5598,77 +6101,195 @@ def _on_sigterm(signum, frame) -> None:
     raise KeyboardInterrupt
 
 
+HELP_SECTIONS = (
+    ("Work on stacks", {
+        "update": (("--update web db", "update two stacks"),
+                   ("--update --all --only-outdated", "update every stack that has a new image"),
+                   ("--update web --skip-backup", "update without a backup")),
+        "start": (("--start web", ""),),
+        "stop": (("--stop web db", ""), ("--stop --all", "stop everything, priority 1 last")),
+        "restart": (("--restart web", ""),),
+        "remove": (("--remove web", "bring it back later with --start web"),),
+        "healthcheck": (("--healthcheck", "check every stack"),
+                        ("--healthcheck web --check-images", "ask the registries now")),
+    }),
+    ("Backups", {
+        "backups": (("--backups", "all backups"), ("--backups web", "only those of web")),
+        "list_backups": (("--list-backups web", ""),),
+        "rollback": (("--rollback web", "pick a backup from a list"),
+                     ("--rollback web --auto", "newest backup, no questions"),
+                     ("--rollback web --to 12_12_26_10_00_00", "this backup")),
+        "prune": (("--prune web", "delete all backups of web, asks first"),
+                  ("--prune", "delete all backups of all stacks, asks first"),
+                  ("--prune web --dry-run", "only show what would be deleted"),
+                  ("--prune web --auto", "no questions, for scripts and cron"),
+                  ("--prune --all --auto --older-than 30d", "every stack, backups older than 30 days"),
+                  ("--prune web db --auto --keep 3", "keep the 3 newest of each stack")),
+        "keep": (("--prune --all --auto --keep 1", "leave only the newest of each stack"),),
+        "older_than": (("--prune web --keep 2 --older-than 14d", "older than 14 days, but never the 2 newest"),),
+        "to": (("--rollback web --to 12_12_26", "the start of the name is enough"),),
+        "skip_backup": (("--rollback web --skip-backup", "no safety backup first"),),
+        "no_volumes": (("--rollback web --no-volumes", "restore the files, keep the volume data"),),
+    }),
+    ("Which stacks, and how", {
+        "stack": (("--stop --stack web db", "same as --stop web db"),),
+        "all": (("--restart --all", ""),),
+        "auto": (("--auto", "update all stacks"), ("--auto --only-outdated", "a nightly update from cron")),
+        "only_outdated": (("--update --all --only-outdated", ""),),
+        "parallel": (("--update --all -j 2", "two stacks at a time"),),
+        "dry_run": (("--update web --dry-run", ""),),
+        "verbose": (("--update web -v", ""),),
+    }),
+    ("Health check", {
+        "check_images": (("--healthcheck --check-images", ""),),
+        "no_image_check": (("--healthcheck --no-image-check", "only container health, much faster"),),
+        "no_error_actions": (("--healthcheck --no-error-actions", ""),),
+        "watch": (("--watch -v", "run it by hand and see every event"),),
+    }),
+    ("Settings and TugBoat itself", {
+        "set_config": (("--set-config live_interval 5", ""), ("--set-config backup_retention", "show the value"),
+                       ("--set-config ignore_folders old test", "a setting with several values")),
+        "install": (("--install", ""),),
+        "uninstall": (("--uninstall", ""),),
+        "check_update": (("--check-update", ""),),
+        "self_update": (("--self-update", ""),),
+        "run_fixes": (("--run-fixes", ""),),
+        "soft_reset": (("--soft-reset --dry-run", "see what would be cleared"),),
+        "version": (("--version", ""),),
+        "help": (),
+    }),
+)
+HELP_INTRO = ("Without an action TugBoat shows the overview and a menu. STACK is the name of a stack's folder; give "
+              "several with spaces or commas. An action without names asks which stacks, unless --all or --auto is given. "
+              "TugBoat restarts itself with sudo when it needs root.")
+HELP_SCRIPTS = (
+    "Add --auto so nothing is asked, and try the command with --dry-run first. Exit codes: 0 = done, 1 = something "
+    "failed or a stack has a problem, 2 = wrong use or settings, 130 = interrupted.",
+    (("0 4 * * 0  root  /usr/local/bin/tugboat --prune --all --auto --keep 5 --older-than 30d", "/etc/cron.d line: weekly clean-up"),
+     ("tugboat --prune \"$STACK\" --auto || echo \"prune failed\"", "an empty $STACK is refused"),
+     ("tugboat --update web --auto && echo updated", "")))
+
+
+class HelpParser(argparse.ArgumentParser):
+
+    def format_usage(self) -> str:
+        return f"Usage: {self.prog} [ACTION] [STACK ...] [OPTIONS]      ({self.prog} --help shows everything)\n"
+
+    @staticmethod
+    def names(action: argparse.Action) -> str:
+        value = action.metavar
+        if isinstance(value, tuple):
+            value = f"{value[0]} [{value[1]} ...]"
+        elif action.nargs in ("*", "+"):
+            value = f"[{value} ...]" if action.nargs == "*" else f"{value} ..."
+        return ", ".join(action.option_strings) + (f" {value}" if value else "")
+
+    def format_help(self) -> str:
+        width = max(60, min(term_width(), 110))
+
+        def text(value: str, indent: int) -> list[str]:
+            return textwrap.wrap(value, width, initial_indent=" " * indent, subsequent_indent=" " * indent,
+                                 break_on_hyphens=False, break_long_words=False)
+
+        def shown(examples: tuple, prefix: str = "") -> list[str]:
+            pad = max((len(prefix + command) for command, note in examples if note), default=0)
+            return [f"      {cyan(f'{prefix + command:<{pad}}')}  {dim(note)}" if note else f"      {cyan(prefix + command)}"
+                    for command, note in examples]
+        options = {action.dest: action for action in self._actions}
+        listed = {dest for _, entries in HELP_SECTIONS for dest in entries}
+        other = {dest: () for dest in options if dest not in listed}
+        out = [f"{bold(f'{__title__} {__version__}')} - {self.description}", "",
+               f"Usage: {self.prog} [ACTION] [STACK ...] [OPTIONS]", "", *text(HELP_INTRO, 2)]
+        for title, entries in (*HELP_SECTIONS, *([("Other options", other)] if other else [])):
+            out += ["", bold(title.upper())]
+            for dest, examples in entries.items():
+                out += ["", f"  {bold(self.names(options[dest]))}", *text(str(options[dest].help or ""), 6),
+                        *shown(examples, f"{self.prog} ")]
+        out += ["", bold("IN SCRIPTS AND CRON"), "", *text(HELP_SCRIPTS[0], 2), *shown(HELP_SCRIPTS[1])]
+        return "\n".join(out) + "\n"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = HelpParser(prog="tugboat", add_help=False,
+                        description="manage Docker Compose stacks: update, back up, restore and monitor.")
+    mode = parser.add_mutually_exclusive_group()
+
+    def action(name: str, text: str) -> None:
+        mode.add_argument(name, nargs="*", metavar="STACK", help=text)
+
+    def switch(name: str, text: str, *short: str, group=mode) -> None:
+        group.add_argument(*short, name, action="store_true", help=text)
+
+    action("--update", "Update stacks: stop, back up, pull the new images, start, and wait until they are healthy. When "
+                       "the backup or the update fails, the old version is started again.")
+    action("--start", "Start the containers. A missing container is created (after a backup); its image is only pulled "
+                      "when the host does not have it.")
+    action("--stop", "Stop the containers. They are kept.")
+    action("--restart", "Stop and start the containers, then check their health. No new images are pulled.")
+    action("--remove", f"Remove the containers and networks ({COMPOSE_REMOVE}). Files, volumes and backups stay.")
+    action("--healthcheck", "Check the health of the containers and look for new image versions, write the status file "
+                            "and run the error actions. All stacks when none are named.")
+    action("--backups", "Open the backup menu: browse and sort the backups (date, size, app), open one for its details, "
+                        "restore it or delete it. Also shows backups of stacks that are gone.")
+    action("--list-backups", "Print the backups of the stacks, newest first. All stacks when none are named.")
+    action("--rollback", "Restore a backup of one stack, files and named volumes. The current state is backed up first.")
+    action("--prune", "Delete backups for good: every backup of the named stacks, or of all stacks when none are named. "
+                      "Narrow it down with --keep and --older-than. Asks first; --auto does not ask, and then needs "
+                      "stack names or --all. With --auto it waits for a job that is running on the stack.")
+    switch("--install", "Set up the health checks: the live service or the cron job (healthcheck_mode). TugBoat also "
+                        "keeps this in line on every run.")
+    switch("--uninstall", "Remove the live service and the health check cron job.")
+    switch("--watch", f"Keep the status file up to date live and run the health checks. This is what {LIVE_SERVICE} runs.")
+    switch("--soft-reset", "Forget what TugBoat found by itself (image checks, icons, error-action records). Settings, "
+                           "backups and history stay.")
+    switch("--run-fixes", "Run .TugBoat/bin/fixes.sh now. It also runs by itself whenever it changes.")
+    mode.add_argument("--set-config", nargs="+", metavar=("SETTING", "VALUE"),
+                      help="Change one setting in TugBoat.conf; it is checked before it is saved. With only the name it "
+                           "shows the value.")
+    switch("--check-update", "Look for a newer TugBoat release on GitHub.")
+    switch("--self-update", "Install the newest TugBoat release from GitHub.")
+
+    parser.add_argument("--stack", nargs="+", action="extend", metavar="STACK", default=[],
+                        help="Name the stacks here instead of after the action.")
+    switch("--all", "Run the action on all stacks. Without an action: update all.", group=parser)
+    switch("--auto", "Ask nothing and confirm everything. Takes all stacks when none are named (--prune then also needs "
+                     "--all). Without an action: update.", group=parser)
+    switch("--only-outdated", "With --update: only the stacks that have a new image version.", group=parser)
+    parser.add_argument("-j", "--parallel", type=int, metavar="N",
+                        help="Handle this many stacks at the same time (default: parallel_stacks in TugBoat.conf).")
+    switch("--skip-backup", "Make no backup first (update, rollback, and start/restart when containers have to be "
+                            "created).", group=parser)
+    switch("--no-volumes", "Leave named volumes out: not saved in backups, not restored by a rollback.", group=parser)
+    parser.add_argument("--to", metavar="BACKUP",
+                        help="With --rollback: the backup to restore, by its folder name or the start of it.")
+    parser.add_argument("--keep", type=int, metavar="N",
+                        help="With --prune: leave the newest N backups of each stack.")
+    parser.add_argument("--older-than", metavar="AGE",
+                        help="With --prune: only backups older than this (12h, 30d). Together with --keep a backup has to "
+                             "match both.")
+    images = parser.add_mutually_exclusive_group()
+    switch("--check-images", "Ask the registries for new images now, even if image_check_interval has not passed.",
+           group=images)
+    switch("--no-image-check", "Do not ask the registries for new images.", group=images)
+    switch("--no-error-actions", "Do not run the error actions in the stacks' TugBoat.stack files.", group=parser)
+    switch("--verbose", "Show the full output of every command while it runs.", "-v", group=parser)
+    switch("--dry-run", "Show what would happen, without doing it.", group=parser)
+    parser.add_argument("--version", action="version", help="Show the TugBoat version.",
+                        version=f"{__title__} {__version__} - {__author__} - {__git__}")
+    parser.add_argument("-h", "-help", "--help", action="help", help="Show this help.")
+    return parser
+
+
+def split_names(values: list[str]) -> list[str]:
+    return [name.strip() for value in values for name in value.split(",") if name.strip()]
+
+
 def main() -> int:
     global REGISTRY_TIMEOUT, ICONS
     if sys.version_info < (3, 9):
         say_error(f"{__title__} needs Python 3.9 or newer (this is {sys.version.split()[0]})")
         return 2
-    parser = argparse.ArgumentParser(
-        description="Manage Docker Compose stacks.",
-        epilog="Stack names are folder names. Give them after the action or with --stack. "
-               "With no names, use --all, --auto or pick from a list.")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--update", nargs="*", metavar="STACK",
-                      help="stop -> backup -> pull -> start -> health check")
-    mode.add_argument("--start", nargs="*", metavar="STACK", help="start the stack's containers; a missing container is created, and its image pulled only if the host does not have it")
-    mode.add_argument("--stop", nargs="*", metavar="STACK", help="stop the stack's containers (they are kept)")
-    mode.add_argument("--remove", nargs="*", metavar="STACK",
-                      help=f"remove the stack's containers ({COMPOSE_REMOVE}); files and volumes stay")
-    mode.add_argument("--restart", nargs="*", metavar="STACK",
-                      help="stop -> start -> health check, without pulling new images")
-    mode.add_argument("--rollback", nargs="*", metavar="STACK",
-                      help="restore a backup of one stack (the current state is backed up first)")
-    mode.add_argument("--list-backups", nargs="*", metavar="STACK",
-                      help="list the backups of the stacks (all stacks if no names)")
-    mode.add_argument("--healthcheck", nargs="*", metavar="STACK",
-                      help="check status/health and new image versions, write the status file "
-                           "(all stacks if no names)")
-    mode.add_argument("--install", action="store_true",
-                      help="set up the cron job that runs --healthcheck every healthcheck_interval "
-                           "minutes (TugBoat also keeps it in line on every run, see manage_cron)")
-    mode.add_argument("--uninstall", action="store_true", help="remove the TugBoat cron job and live status service")
-    mode.add_argument("--watch", action="store_true",
-                      help=f"keep container health in the status file up to date (what {LIVE_SERVICE} runs)")
-    mode.add_argument("--soft-reset", action="store_true",
-                      help="forget what TugBoat found by itself (image checks, icons, error-action records); "
-                           "settings, backups and history stay")
-    mode.add_argument("--run-fixes", action="store_true",
-                      help="run .TugBoat/bin/fixes.sh now (it also runs by itself whenever it changes)")
-    mode.add_argument("--set-config", nargs="+", metavar=("SETTING", "VALUE"),
-                      help="change one setting in TugBoat.conf, e.g. --set-config live_interval 5 "
-                           "(list settings take several values; only SETTING shows its value)")
-    mode.add_argument("--check-update", action="store_true",
-                      help="check GitHub for a newer TugBoat release")
-    mode.add_argument("--self-update", action="store_true",
-                      help="install the newest TugBoat release from GitHub")
-    parser.add_argument("--stack", nargs="+", action="extend", metavar="STACK", default=[],
-                        help="stack(s) to act on, for any action (no action given: ask, or update with --auto)")
-    parser.add_argument("--all", action="store_true",
-                        help="run the action on all stacks (on its own: update all)")
-    parser.add_argument("--auto", action="store_true",
-                        help="no questions: default action update, all stacks unless named, confirm everything")
-    parser.add_argument("--only-outdated", action="store_true",
-                        help="update only stacks that have a new image version (update only)")
-    parser.add_argument("-j", "--parallel", type=int, metavar="N",
-                        help="stacks to handle at the same time (default: parallel_stacks in the config)")
-    parser.add_argument("--no-volumes", action="store_true",
-                        help="leave named volumes out: not archived in backups, not restored by a rollback")
-    parser.add_argument("--skip-backup", action="store_true",
-                        help="skip the backup (update, rollback, and start/restart when containers have to be created)")
-    parser.add_argument("--to", metavar="BACKUP",
-                        help="the backup to roll back to, by folder name or its start (rollback only)")
-    images_opt = parser.add_mutually_exclusive_group()
-    parser.add_argument("--no-error-actions", action="store_true",
-                        help="do not run the error actions from the stacks' TugBoat.stack files")
-    images_opt.add_argument("--no-image-check", action="store_true",
-                            help="do not ask the registries for new image versions")
-    images_opt.add_argument("--check-images", action="store_true",
-                            help="ask the registries now, even if image_check_interval has not passed")
-    parser.add_argument("-v", "--verbose", action="store_true", help="show full command output live")
-    parser.add_argument("--dry-run", action="store_true", help="show actions without running them")
-    parser.add_argument("--version", action="version",
-                        version=f"{__title__} {__version__} - {__author__} - {__git__}")
-    args = parser.parse_args()
+    args = build_parser().parse_args()
     signal.signal(signal.SIGTERM, _on_sigterm)
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -5771,14 +6392,36 @@ def main() -> int:
     if args.soft_reset:
         return run_soft_reset(cfg, stacks, args.dry_run)
 
+    action: str | None = None
+    raw_names: list[str] = list(args.stack)
+    rollback_to: Path | None = None
+    if args.prune is None and (args.keep is not None or args.older_than is not None):
+        say_error("--keep and --older-than only work with --prune.")
+        return 2
+    if args.prune is not None:
+        return run_prune(split_names([*args.prune, *args.stack]), cfg, stacks, db, args)
+
+    def browse_backups(only: list[str]) -> BackupEntry | None:
+        if not (IS_TTY and sys.stdin.isatty()):
+            raise ValueError("The backup menu needs a terminal - use --list-backups or --prune")
+        return run_backup_menu(only, cfg, stacks, db, args.dry_run)
+
+    if args.backups is not None:
+        try:
+            chosen_backup = browse_backups(split_names([*args.backups, *args.stack]))
+        except (OSError, ValueError) as e:
+            say_error(str(e))
+            return 2
+        if chosen_backup is None:
+            return 0
+        action, raw_names, rollback_to = "rollback", [chosen_backup.stack], chosen_backup.path
+
     if not stacks:
         say(yellow(f"No stacks found in {', '.join(map(str, cfg.stacks_dirs))}"))
         return 0
 
-    action: str | None = None
-    raw_names: list[str] = list(args.stack)
     if args.list_backups is not None:
-        wanted = [n.strip() for v in list(args.list_backups) + list(args.stack) for n in v.split(",") if n.strip()]
+        wanted = split_names([*args.list_backups, *args.stack])
         try:
             chosen = pick_stacks_by_name(wanted, stacks, cfg) if wanted else stacks
         except ValueError as e:
@@ -5791,11 +6434,11 @@ def main() -> int:
         if value is not None:
             action = a
             raw_names = list(value) + raw_names
-    names = [n.strip() for v in raw_names for n in v.split(",") if n.strip()]
+    names = split_names(raw_names) if rollback_to is None else raw_names
     if action is None and (args.all or args.auto):
         action = "update"
 
-    if names and args.all:
+    if names and args.all and rollback_to is None:
         say_error("Give stack names or --all, not both.")
         return 2
     if args.only_outdated and action not in (None, "update"):
@@ -5812,6 +6455,16 @@ def main() -> int:
     if action is None:
         snaps = show_overview(stacks, db)
         action = ask_for_action()
+        while action == "backups":
+            try:
+                chosen_backup = browse_backups(names)
+            except (OSError, ValueError) as e:
+                say_error(str(e))
+                chosen_backup = None
+            if chosen_backup:
+                action, names, rollback_to = "rollback", [chosen_backup.stack], chosen_backup.path
+            else:
+                action = ask_for_action()
         if action is None:
             say(dim("Nothing selected, exiting."))
             return 0
@@ -5835,7 +6488,6 @@ def main() -> int:
         say(dim("Nothing selected, exiting."))
         return 0
 
-    rollback_to: Path | None = None
     if action == "rollback":
         if len(selected) != 1:
             say_error("Roll back one stack at a time - name it, for example: --rollback web")
@@ -5844,7 +6496,9 @@ def main() -> int:
         if not backups:
             say_error(f"No backups of '{selected[0].name}' in {cfg.backup_root(selected[0].name)}")
             return 2
-        if args.to:
+        if rollback_to:
+            pass
+        elif args.to:
             matches = ([d for _, d in backups if d.name == args.to]
                        or [d for _, d in backups if d.name.startswith(args.to)])
             if len(matches) != 1:
