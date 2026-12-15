@@ -41,7 +41,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 __title__ = "TugBoat"
-__version__ = "0.10.0"
+__version__ = "0.10.1"
 __author__ = "Henrik Isefjær Olsen"
 __git__ = "https://github.com/hen-io/TugBoat"
 
@@ -374,6 +374,10 @@ def term_width() -> int:
     return shutil.get_terminal_size((100, 24)).columns
 
 
+def term_height() -> int:
+    return shutil.get_terminal_size((100, 24)).lines
+
+
 def fmt_time(seconds: float) -> str:
     if seconds < 60:
         return f"{seconds:.1f}s"
@@ -390,6 +394,8 @@ def rule(title: str = "") -> None:
 
 
 def banner() -> None:
+    if os.environ.get(MENU_ENV):
+        return
     lines = [f"{__title__} v{__version__}", "Docker Compose stack updater",
              f"by {__author__}", __git__]
     h, v, tl, tr, bl, br = ("─", "│", "╭", "╮", "╰", "╯") if UNICODE else ("-", "|", "+", "+", "+", "+")
@@ -2362,83 +2368,221 @@ def pick_stacks_by_name(names: list[str], stacks: list[Path], cfg: Config) -> li
     return picked
 
 
-def _prompt(text: str = "> ") -> str | None:
+KEY_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO.|.", re.S)
+KEY_NAMES = {"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down", "\x1b[C": "right", "\x1bOC": "right",
+             "\x1b[D": "left", "\x1bOD": "left", "\x1b[5~": "pgup", "\x1b[6~": "pgdn", "\x1b[H": "home",
+             "\x1bOH": "home", "\x1b[1~": "home", "\x1b[F": "end", "\x1bOF": "end", "\x1b[4~": "end",
+             "\r": "enter", "\n": "enter", "\x1b": "esc", "\x7f": "esc"}
+
+
+class Screen:
+
+    def __init__(self, full: bool = True):
+        self.full = full
+        self.drawn = 0
+
+    def __enter__(self) -> "Screen":
+        self.fd = sys.stdin.fileno()
+        self.keys: list[str] = []
+        self.last = ""
+        self.saved = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd, termios.TCSAFLUSH)
+        write(("\033[?1049h" if self.full else "") + "\033[?25l\033[?7l")
+        return self
+
+    def __exit__(self, *_) -> None:
+        write(("" if self.full else self._back() + "\033[J") + "\033[?7h\033[?25h" + ("\033[?1049l" if self.full else ""))
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def show(self, lines: list[str]) -> None:
+        frame = "\n".join(line + "\033[K" for line in lines) + "\033[J"
+        if frame != self.last:
+            write(("\033[H" if self.full else self._back()) + frame)
+            self.last, self.drawn = frame, len(lines)
+
+    def _back(self) -> str:
+        return (f"\033[{self.drawn - 1}A" if self.drawn > 1 else "") + "\r"
+
+    def key(self, timeout: float) -> str:
+        if not self.keys and select.select([self.fd], [], [], timeout)[0]:
+            data = self._read()
+            if data.endswith(b"\x1b") and select.select([self.fd], [], [], 0.05)[0]:
+                data += self._read()
+            self.keys = [KEY_NAMES.get(k, k.lower() if len(k) == 1 else "")
+                         for k in KEY_RE.findall(data.decode("utf-8", "ignore"))]
+        return self.keys.pop(0) if self.keys else ""
+
+    def _read(self) -> bytes:
+        try:
+            data = os.read(self.fd, 64)
+        except OSError:
+            data = b""
+        if not data:
+            raise KeyboardInterrupt
+        return data
+
+
+ALL = object()
+
+
+@dataclass
+class Choice:
+    value: object
+    text: str
+    note: str = ""
+    key: str = ""
+    section: str = ""
+
+
+class Picker:
+
+    def __init__(self, title: str, choices: list[Choice], many: bool = False, start: object = None):
+        self.title, self.choices, self.many = title, choices, many
+        numbers = iter(range(1, len(choices) + 1))
+        self.keys = [c.key or str(next(numbers)) for c in choices]
+        self.at = next((i for i, c in enumerate(choices) if start is not None and c.value == start), 0)
+        self.marked: set[int] = set()
+        self.typed = ""
+        self.top = 0
+        self.page = 10
+        self.done = False
+        self.result: list[Choice] | None = None
+
+    def press(self, key: str) -> None:
+        last = len(self.choices) - 1
+        moves = {"up": (self.at or last + 1) - 1, "down": (self.at + 1) % (last + 1), "home": 0, "end": last,
+                 "pgup": max(0, self.at - self.page), "pgdn": min(last, self.at + self.page)}
+        typed, self.typed = self.typed, ""
+        if key in moves:
+            self.at = moves[key]
+        elif key in ("q", "esc"):
+            self.done = True
+        elif key == " " and self.many and self.choices[self.at].value is not None:
+            self.marked ^= {self.at}
+        elif key == "enter":
+            chosen = [self.choices[i] for i in sorted(self.marked)] or [self.choices[self.at]]
+            self.done = True
+            self.result = None if self.choices[self.at].value is None else chosen
+        else:
+            self.typed = next((t for t in (typed + key, key) if t in self.keys), "")
+            self.at = self.keys.index(self.typed) if self.typed else self.at
+
+    def lines(self, height: int) -> list[str]:
+        wide = max(len(c.text) for c in self.choices)
+        digits = max(len(k) for k in self.keys)
+        body: list[str] = []
+        where, head, section = 0, 0, ""
+        for i, choice in enumerate(self.choices):
+            head = len(body) if i == self.at else head
+            if choice.section != section:
+                section = choice.section
+                body += ["", f"  {dim(section)}"] if section.strip() else [""]
+            if i == self.at:
+                where = len(body)
+            mark = "" if not self.many else "    " if choice.value is None else "[x] " if i in self.marked else "[ ] "
+            text = f"{choice.text:<{wide}}" if choice.note else choice.text
+            body.append(f"{cyan(SYM['arrow']) if i == self.at else ' '} {cyan(f'{self.keys[i]:>{digits}}')}  {mark}"
+                        f"{bold(text) if i == self.at else text}" + (f"  {choice.note}" if choice.note else ""))
+        self.page = max(1, height - 3)
+        self.top = max(0, min(max(min(self.top, head), where - self.page + 1), len(body) - self.page))
+        move, sep = ("↑↓", " · ") if UNICODE else ("up/down", " | ")
+        hint = [f"{move} move", *(["Space mark"] if self.many else []), "Enter confirm" if self.many else "Enter select",
+                "q back"]
+        more = f"{sep}{self.at + 1}/{len(self.choices)}" if len(body) > self.page else ""
+        return [bold(self.title), *body[self.top:self.top + self.page], "", dim(sep.join(hint) + more)][:max(1, height)]
+
+
+def has_keys() -> bool:
+    return IS_TTY and sys.stdin.isatty() and os.environ.get("TERM", "") not in ("", "dumb")
+
+
+def choose(title: str, choices: list[Choice], many: bool = False, start: object = None) -> list[object] | None:
+    say()
+    if not has_keys():
+        return choose_by_number(title, choices, many)
+    picker = Picker(title, choices, many, start)
     try:
-        return input(cyan(text)).strip().lower()
+        with Screen(full=False) as screen:
+            while not picker.done:
+                screen.show(picker.lines(term_height() - 1))
+                key = screen.key(1)
+                if key:
+                    picker.press(key)
+    except KeyboardInterrupt:
+        picker.result = None
+    if picker.result is None:
+        return None
+    names = [c.text for c in picker.result]
+    say(f"{bold(title)} {dim(SYM['arrow'])} {', '.join(names) if len(names) < 6 else f'{len(names)} chosen'}")
+    return [c.value for c in picker.result]
+
+
+def choose_by_number(title: str, choices: list[Choice], many: bool) -> list[object] | None:
+    say(bold(title))
+    numbered = [c for c in choices if c.value is not None and c.value is not ALL]
+    for i, choice in enumerate(numbered, 1):
+        say(f"  {cyan(f'{i:>2}')}  {choice.text}" + (f"  {choice.note}" if choice.note else ""))
+    say(dim("  e.g. 1,3 or 2-4, a = all, q = quit" if many else "  q = quit"))
+    while True:
+        answer = _prompt()
+        if answer is None or answer in ("q", "quit", "exit"):
+            return None
+        picked = parse_selection(answer, len(numbered))
+        if picked and (many or len(picked) == 1):
+            return [numbered[i].value for i in picked]
+        say(yellow("  Invalid choice, try again."))
+
+
+def _ask_text(text: str) -> str | None:
+    try:
+        return input(cyan(text)).strip()
     except (EOFError, KeyboardInterrupt):
         say()
         return None
 
 
-def _menu_item(key: str, text: str) -> None:
-    say(f"  {cyan(f'{key:>2}')}  {text}")
+def _prompt(text: str = "> ") -> str | None:
+    answer = _ask_text(text)
+    return None if answer is None else answer.lower()
 
 
 def ask_for_action() -> str | None:
-    say("\n" + bold("What do you want to do?"))
-    _menu_item("1", f"Update  {dim('stop → backup → pull → start' if UNICODE else 'stop, backup, pull, start')}")
-    _menu_item("2", "Start")
-    _menu_item("3", "Stop")
-    _menu_item("4", "Health check")
-    _menu_item("5", f"Restart  {dim('stop → start, no pull' if UNICODE else 'stop, start, no pull')}")
-    _menu_item("6", f"Rollback  {dim('restore a backup of one stack')}")
-    _menu_item("7", f"Remove  {dim('docker compose down: removes the containers, keeps the files')}")
-    _menu_item("8", f"Backups  {dim('browse, sort, restore and delete backups')}")
-    _menu_item("q", dim("Quit"))
-    while True:
-        answer = _prompt()
-        if answer is None or answer in ("q", "quit", "exit"):
-            return None
-        if answer in ("1", "u", "update"):
-            return "update"
-        if answer in ("2", "start"):
-            return "start"
-        if answer in ("3", "stop"):
-            return "stop"
-        if answer in ("4", "h", "health", "healthcheck"):
-            return "healthcheck"
-        if answer in ("5", "r", "restart"):
-            return "restart"
-        if answer in ("6", "rollback"):
-            return "rollback"
-        if answer in ("7", "remove"):
-            return "remove"
-        if answer in ("8", "b", "backups"):
-            return "backups"
-        say(yellow("  Invalid choice, try again."))
+    picked = choose("What do you want to do?", [
+        Choice("update", "Update", dim("back up, pull new images, start")),
+        Choice("start", "Start", dim("create what is missing")),
+        Choice("stop", "Stop", dim("keep the containers")),
+        Choice("healthcheck", "Health check", dim("containers and new images")),
+        Choice("restart", "Restart", dim("no new images")),
+        Choice("rollback", "Rollback", dim("restore a backup")),
+        Choice("remove", "Remove", dim("delete the containers, keep the files")),
+        Choice("backups", "Backups", dim("browse, restore, delete")),
+        Choice("advanced", "Advanced", dim("every function and setting")),
+        Choice(None, "Quit", key="q")])
+    return picked[0] if picked else None
 
 
 def ask_for_stacks(stacks: list[Path], action: str, snaps: dict[str, dict] | None = None,
                    db: "StatusDB | None" = None) -> list[Path]:
-    title = "check" if action == "healthcheck" else action
-    say("\n" + bold(f"Stacks to {title.upper()}"))
-    width = max(len(s.name) for s in stacks)
-    for i, s in enumerate(stacks, 1):
+    many = action != "rollback"
+    choices = []
+    for s in stacks:
         snap = (snaps or {}).get(s.name)
         updates = db.stack(s.name).get("updates_available") if db else 0
-        mark = yellow(f"  {SYM['up']} {fmt_updates(updates)}") if updates else ""
-        if snap:
-            health = HEALTH_STYLE[snap["health"]][1](f"{snap['health']:<9}")
-            _menu_item(str(i), f"{s.name:<{width}}  {health}{mark}".rstrip())
-        else:
-            _menu_item(str(i), f"{s.name:<{width}}{mark}".rstrip())
-    _menu_item("a", bold("ALL stacks"))
-    _menu_item("q", dim("Quit"))
-    say(dim("  e.g. 1,3 or 2-4"))
+        note = HEALTH_STYLE[snap["health"]][1](f"{snap['health']:<9}") if snap else ""
+        choices.append(Choice(s, s.name, note + (yellow(f"  {SYM['up']} {fmt_updates(updates)}") if updates else "")))
+    if many:
+        choices.append(Choice(ALL, "ALL stacks", key="a"))
+    choices.append(Choice(None, "Quit", key="q"))
     while True:
-        answer = _prompt()
-        if answer is None or answer in ("q", "quit", "exit"):
+        picked = choose(f"Stacks to {'check' if action == 'healthcheck' else action}", choices, many)
+        if not picked:
             return []
-        idx = parse_selection(answer, len(stacks))
-        if idx is None:
-            say(yellow("  Invalid selection, try again."))
-            continue
-        if action in ("stop", "restart", "remove") and len(idx) == len(stacks) and len(stacks) > 1:
-            confirm = _prompt(f"{action.capitalize()} ALL {len(stacks)} stacks? [y/N] ")
-            if confirm not in ("y", "yes"):
+        chosen = list(stacks) if ALL in picked else picked
+        if action in ("stop", "restart", "remove") and len(chosen) == len(stacks) and len(stacks) > 1:
+            if _prompt(f"{action.capitalize()} ALL {len(stacks)} stacks? [y/N] ") not in ("y", "yes"):
                 say(yellow("  Cancelled - select again or 'q' to quit."))
                 continue
-        return [stacks[i] for i in idx]
+        return chosen
 
 
 def new_backup_dest(stack: Path, cfg: Config) -> Path:
@@ -4783,21 +4927,10 @@ def _restart_old(stack: Path, cfg: Config, ui: Runner, res: StackResult, what: s
 
 
 def ask_for_backup(stack: Path, backups: list[tuple[datetime, Path]]) -> Path | None:
-    say("\n" + bold(f"Backups of {stack.name}"))
-    for i, (when, folder) in enumerate(backups, 1):
-        age = fmt_age((datetime.now() - when).total_seconds())
-        _menu_item(str(i), f"{folder.name}  {dim(when.strftime('%Y-%m-%d %H:%M') + ', ' + age)}")
-    _menu_item("q", dim("Quit"))
-    say(dim("  Enter = newest"))
-    while True:
-        answer = _prompt()
-        if answer is None or answer in ("q", "quit", "exit"):
-            return None
-        if answer == "":
-            return backups[0][1]
-        if answer.isdigit() and 1 <= int(answer) <= len(backups):
-            return backups[int(answer) - 1][1]
-        say(yellow("  Invalid choice, try again."))
+    picked = choose(f"Backups of {stack.name}", [
+        *(Choice(folder, when.strftime("%Y-%m-%d %H:%M"), dim(fmt_age((datetime.now() - when).total_seconds())))
+          for when, folder in backups), Choice(None, "Quit", key="q")])
+    return picked[0] if picked else None
 
 
 def clear_folder(folder: Path, root: Path, excludes: list[str]) -> None:
@@ -5144,51 +5277,6 @@ def run_prune(names: list[str], cfg: Config, stacks: list[Path], db: StatusDB | 
 
 
 SHARED_BACKUPS = "(all stacks)"
-KEY_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1bO.|.", re.S)
-KEY_NAMES = {"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down", "\x1b[C": "right", "\x1bOC": "right",
-             "\x1b[D": "left", "\x1bOD": "left", "\x1b[5~": "pgup", "\x1b[6~": "pgdn", "\x1b[H": "home",
-             "\x1bOH": "home", "\x1b[1~": "home", "\x1b[F": "end", "\x1bOF": "end", "\x1b[4~": "end",
-             "\r": "enter", "\n": "enter", "\x1b": "esc", "\x7f": "esc"}
-
-
-class Screen:
-
-    def __enter__(self) -> "Screen":
-        self.fd = sys.stdin.fileno()
-        self.keys: list[str] = []
-        self.last = ""
-        self.saved = termios.tcgetattr(self.fd)
-        tty.setcbreak(self.fd)
-        write("\033[?1049h\033[?25l\033[?7l")
-        return self
-
-    def __exit__(self, *_) -> None:
-        write("\033[?7h\033[?25h\033[?1049l")
-        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
-
-    def show(self, lines: list[str]) -> None:
-        frame = "\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J"
-        if frame != self.last:
-            self.last = frame
-            write(frame)
-
-    def key(self, timeout: float) -> str:
-        if not self.keys and select.select([self.fd], [], [], timeout)[0]:
-            data = self._read()
-            if data.endswith(b"\x1b") and select.select([self.fd], [], [], 0.05)[0]:
-                data += self._read()
-            self.keys = [KEY_NAMES.get(k, k.lower() if len(k) == 1 else "")
-                         for k in KEY_RE.findall(data.decode("utf-8", "ignore"))]
-        return self.keys.pop(0) if self.keys else ""
-
-    def _read(self) -> bytes:
-        try:
-            data = os.read(self.fd, 64)
-        except OSError:
-            data = b""
-        if not data:
-            raise KeyboardInterrupt
-        return data
 
 
 def plain(text: str) -> str:
@@ -6101,6 +6189,235 @@ def _on_sigterm(signum, frame) -> None:
     raise KeyboardInterrupt
 
 
+@dataclass(frozen=True)
+class Function:
+    text: str
+    note: str
+    run: "tuple[str, ...] | Callable[[AdvancedMenu], list[str] | None]"
+    names: bool = False
+    sure: str = ""
+    pause: bool = True
+
+
+class AdvancedMenu:
+
+    def __init__(self, stacks: list[Path], names: list[str], args: argparse.Namespace):
+        self.stacks, self.names = stacks, names
+        self.switches = {dest: bool(getattr(args, dest)) for dest in ADVANCED_SWITCHES}
+        self.parallel = args.parallel
+        self.changed = False
+
+    def choices(self) -> list[Choice]:
+        found = [Choice(entry, entry.text, dim(entry.note), section=section)
+                 for section, entries in ADVANCED for entry in entries]
+        for dest, (text, note) in ADVANCED_SWITCHES.items():
+            state = green(f"{'on':<6}") if self.switches[dest] else dim(f"{'off':<6}")
+            found.append(Choice(dest, text, state + dim(note), section="Options for the functions above"))
+        found.append(Choice("parallel", "Stacks at a time", f"{str(self.parallel or 'auto'):<6}"
+                            + dim("auto = parallel_stacks"), section=found[-1].section))
+        return found + [Choice(None, "Back", key="q", section=" ")]
+
+    def options(self) -> list[str]:
+        flags = [f"--{dest.replace('_', '-')}" for dest, on in self.switches.items() if on]
+        return flags + ([f"--parallel={self.parallel}"] if self.parallel else [])
+
+    def run(self) -> bool:
+        at: object = None
+        while True:
+            picked = choose("Advanced", self.choices(), start=at)
+            if not picked:
+                return self.changed
+            at = picked[0]
+            if at == "parallel":
+                self.ask_parallel()
+            elif at in self.switches:
+                self.switches[at] = not self.switches[at]
+            else:
+                self.start(at)
+
+    def ask_parallel(self) -> None:
+        answer = _ask_text("Stacks at a time (empty = auto): ")
+        if answer is not None and answer and not (answer.isdigit() and int(answer) > 0):
+            say_error("Give a number of 1 or more")
+        elif answer is not None:
+            self.parallel = int(answer) if answer else None
+
+    def start(self, entry: Function) -> None:
+        if entry.sure and not self.switches["dry_run"] and _prompt(f"{entry.sure} [y/N] ") not in ("y", "yes"):
+            say(dim("Cancelled."))
+            return
+        command = entry.run(self) if callable(entry.run) else list(entry.run)
+        if command is None:
+            return
+        self.changed = True
+        if entry.names:
+            command += [f"--stack={name}" for name in self.names]
+        self.call([*command, *self.options()])
+        if entry.pause:
+            _ask_text("Enter = back ")
+
+    def call(self, command: list[str]) -> int:
+        env = dict(os.environ, **{MENU_ENV: "1"})
+        before = signal.signal(signal.SIGINT, lambda *_: None)
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *command], env=env)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            proc.wait()
+            raise
+        finally:
+            signal.signal(signal.SIGINT, before)
+
+
+def menu_prune(menu: AdvancedMenu) -> list[str] | None:
+    try:
+        entries = all_backups(load_config(config_source()))
+    except (OSError, ValueError) as e:
+        say_error(str(e))
+        return None
+    if not entries:
+        say(f"{green(SYM['ok'])} No backups to delete")
+        return None
+    counts: dict[str, int] = {}
+    for entry in sorted(entries, key=lambda e: e.stack.lower()):
+        counts[entry.stack] = counts.get(entry.stack, 0) + 1
+    names: list[str] = list(menu.names)
+    if not names:
+        picked = choose("Delete backups of", [
+            *(Choice(name, plain(name), dim(fmt_count(count))) for name, count in counts.items() if name),
+            Choice(ALL, "ALL stacks", dim(fmt_count(len(entries))), key="a"), Choice(None, "Back", key="q")], many=True)
+        if not picked:
+            return None
+        names = [] if ALL in picked else picked
+    keep = _ask_text("Keep the newest how many per stack? (empty = none) ")
+    age = _ask_text("Only older than, e.g. 30d (empty = any age) ") if keep is not None else None
+    if keep is None or age is None:
+        return None
+    return ["--prune", *(f"--stack={name}" for name in names), *([f"--keep={keep}"] if keep else []),
+            *([f"--older-than={age}"] if age else [])]
+
+
+def edit_settings(menu: AdvancedMenu, only: str = "") -> None:
+    at: object = None
+    while True:
+        path = config_source()
+        try:
+            raw = parse_config_text(path.read_text(encoding="utf-8"), path.name) if path.is_file() else {}
+        except (OSError, ValueError) as e:
+            say_error(str(e))
+            return
+        values = {key: raw.get(key, config_default(key, raw)) for key in CONFIG_DEFAULTS}
+        shown = {key: ", ".join(v) if isinstance(v, list) else v for key, v in values.items()}
+        brief = {key: v if len(v) <= 20 else v[:17] + "..." for key, v in shown.items()}
+        picked = choose(f"{only or 'All'} settings", [
+            *(Choice(key, key, f"{brief[key] or '(empty)':<20}  {dim(SETTING_NOTES[key])}", section="" if only else title)
+              for title, keys in zip(CONFIG_GROUP_TITLES, CONFIG_GROUPS) if only in ("", title) for key in keys),
+            Choice(None, "Back", key="q", section="" if only else " ")], start=at)
+        if not picked:
+            return
+        at = key = picked[0]
+        new = ask_setting(key, shown[key])
+        if new is not None and run_set_config([key, new], menu.switches["dry_run"]) == 0:
+            menu.changed = True
+
+
+def ask_setting(key: str, value: str) -> str | None:
+    say(dim(f"  {CONFIG_HELP[key]}"))
+    options = SETTING_CHOICES.get(key) or (("true", "false") if CONFIG_DEFAULTS[key] in ("true", "false") else ())
+    if options:
+        picked = choose(key, [*(Choice(o, o, dim("now") if o == value.lower() else "") for o in options),
+                              Choice(None, "Back", key="q")], start=value.lower())
+        return picked[0] if picked else None
+    if key in LIST_CONFIG_KEYS:
+        say(dim("  Separate several values with commas"))
+    say(f"  Now: {value or '(empty)'}   {dim(f'default: {CONFIG_DEFAULTS[key] or chr(45)}')}")
+    answer = _ask_text("New value (Enter = keep, - = empty): ")
+    return None if not answer else "" if answer == "-" else answer
+
+
+MENU_ENV = "TUGBOAT_MENU"
+CONFIG_GROUP_TITLES = ("General", "Backup", "Docker", "Images", "Icons", "Health check", "TugBoat update")
+SETTING_CHOICES = {"healthcheck_mode": HEALTHCHECK_MODES, "live_mode": LIVE_MODES, "image_prune": IMAGE_PRUNE_MODES}
+ADVANCED_SWITCHES = {
+    "dry_run": ("Dry run", "only show what would happen"),
+    "verbose": ("Verbose", "show full command output"),
+    "skip_backup": ("Skip backup", "no backup first"),
+    "no_volumes": ("No volumes", "leave named volumes out"),
+    "no_error_actions": ("No error actions", "health check only reports"),
+}
+SETTING_NOTES = {
+    "stacks_directory": "extra stack folders",
+    "require_root": "restart with sudo",
+    "status_file": "path of the status JSON",
+    "ignore_folders": "stacks to skip",
+    "backup": "back up before changes",
+    "backup_path": "backup folder",
+    "backup_retention": "backups to keep per stack, 0 = all",
+    "backup_large_mb": "a backup is large from, MB, 0 = off",
+    "backup_large_retention": "large backups to keep per stack",
+    "backup_volumes": "include named volumes",
+    "backup_exclude": "patterns to leave out",
+    "docker_user": "user that runs docker",
+    "file_owner": "owner of TugBoat's files",
+    "health_wait": "wait for healthy, seconds",
+    "command_timeout": "longest command, seconds, 0 = no limit",
+    "parallel_stacks": "stacks at a time",
+    "error_actions": "run the error actions",
+    "image_check": "look for new images",
+    "image_check_interval": "minutes between image checks",
+    "registry_timeout": "wait for a registry, seconds",
+    "image_prune": "images to delete after an update",
+    "icons": "find logos",
+    "icon_index_days": "days between icon index downloads",
+    "healthcheck_mode": "live service or cron job",
+    "healthcheck_interval": "minutes between health checks",
+    "live_mode": "react to events or check at intervals",
+    "live_interval": "seconds between interval checks",
+    "manage_cron": "let TugBoat manage its cron job",
+    "install_dependencies": "install missing Docker and cron",
+    "update_check": "look for new TugBoat releases",
+    "update_check_seconds": "seconds between release checks",
+    "auto_update": "install new releases by itself",
+}
+ADVANCED = (
+    ("Stacks", (
+        Function("Update", "back up, pull new images, start", ("--update",), names=True),
+        Function("Update outdated", "only stacks with a new image", ("--update", "--only-outdated"), names=True),
+        Function("Start", "create what is missing", ("--start",), names=True),
+        Function("Stop", "keep the containers", ("--stop",), names=True),
+        Function("Restart", "no new images", ("--restart",), names=True),
+        Function("Remove", "delete the containers, keep the files", ("--remove",), names=True),
+    )),
+    ("Health", (
+        Function("Health check", "containers, images, error actions", ("--healthcheck",), names=True),
+        Function("Check images now", "ask the registries again", ("--healthcheck", "--check-images"), names=True),
+        Function("Quick check", "containers only", ("--healthcheck", "--no-image-check"), names=True),
+        Function("Watch live", "show container events, Ctrl+C stops", ("--watch",)),
+    )),
+    ("Backups", (
+        Function("Browse", "sort, restore, delete", ("--backups",), names=True, pause=False),
+        Function("List", "print all backups", ("--list-backups",), names=True),
+        Function("Rollback", "restore a backup", ("--rollback",), names=True),
+        Function("Prune", "delete by stack, count or age", menu_prune),
+        Function("Backup settings", "retention, large size, volumes", lambda menu: edit_settings(menu, "Backup")),
+    )),
+    ("TugBoat", (
+        Function("All settings", "change TugBoat.conf", edit_settings),
+        Function("Install checks", "set up the live service or cron job", ("--install",)),
+        Function("Uninstall checks", "remove the live service and cron job", ("--uninstall",),
+                 sure="Remove the live service and cron job?"),
+        Function("Check for update", "look for a new TugBoat", ("--check-update",)),
+        Function("Update TugBoat", "install the newest release", ("--self-update",)),
+        Function("Run fixes", "run fixes.sh again", ("--run-fixes",)),
+        Function("Soft reset", "clear found images, icons, errors", ("--soft-reset",),
+                 sure="Clear image checks, icons and error records?"),
+        Function("Help", "all options with examples", ("--help",)),
+        Function("Version", "", ("--version",)),
+    )),
+)
+
+
 HELP_SECTIONS = (
     ("Work on stacks", {
         "update": (("--update web db", "update two stacks"),
@@ -6159,7 +6476,8 @@ HELP_SECTIONS = (
         "help": (),
     }),
 )
-HELP_INTRO = ("Without an action TugBoat shows the overview and a menu. STACK is the name of a stack's folder; give "
+HELP_INTRO = ("Without an action TugBoat shows the overview and a menu: arrows to move, Space to mark, Enter to run; Advanced has "
+              "every function and setting. STACK is the name of a stack's folder; give "
               "several with spaces or commas. An action without names asks which stacks, unless --all or --auto is given. "
               "TugBoat restarts itself with sudo when it needs root.")
 HELP_SCRIPTS = (
@@ -6455,7 +6773,13 @@ def main() -> int:
     if action is None:
         snaps = show_overview(stacks, db)
         action = ask_for_action()
-        while action == "backups":
+        while action in ("backups", "advanced"):
+            if action == "advanced":
+                if AdvancedMenu(stacks, names, args).run():
+                    script = str(Path(__file__).resolve())
+                    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+                action = ask_for_action()
+                continue
             try:
                 chosen_backup = browse_backups(names)
             except (OSError, ValueError) as e:
